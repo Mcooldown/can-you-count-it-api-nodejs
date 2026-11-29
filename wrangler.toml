@@ -1,0 +1,16 @@
+name = "can-you-count-it-api"
+main = "src/worker.js"
+compatibility_date = "2025-09-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+JWT_TTL_SECONDS = "3600"
+
+# Create the D1 database once with:
+#   npx wrangler d1 create can-you-count-it-db
+# Then replace `database_id` below with the ID printed by Wrangler.
+[[d1_databases]]
+binding = "DB"
+database_name = "can-you-count-it-db"
+database_id = "906afeb0-3bd9-4022-8471-1e9386954aaf"
+migrations_dir = "migrations"

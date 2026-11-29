@@ -1,0 +1,26 @@
+{
+  "name": "can-you-count-it-api-nodejs",
+  "version": "1.0.0",
+  "description": "JavaScript/Hono port of can-you-count-it-api for Cloudflare Workers + D1 and Node.js",
+  "type": "module",
+  "main": "src/worker.js",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:node": "node --watch src/node-server.js",
+    "start": "node src/node-server.js",
+    "test": "node --test test/*.test.js",
+    "db:migrate:local": "wrangler d1 migrations apply can-you-count-it-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply can-you-count-it-db --remote",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.0",
+    "hono": "^4.7.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
