@@ -146,6 +146,8 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     const levelsRes = await postJson('/api/get-all-levels', {}, null);
     assert.equal(levelsRes.status, 200);
     assert.equal(levelsRes.json.levels.length, 5);
+    assert.equal(levelsRes.json.levels[0].play_time, 60);
+    assert.equal(levelsRes.json.levels[0].correct_score, 5);
 
     const levelByIdGet = await app.fetch(
       new Request('http://localhost/api/get-level-by-id?level_id=2'),
@@ -154,18 +156,24 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     assert.equal(levelByIdGet.status, 200);
     assert.equal((await levelByIdGet.json()).level.name, 'Intermediate');
 
+    const allItems = await postJson('/api/get-all-items', {});
+    assert.equal(allItems.status, 200);
+    assert.equal(allItems.json.items.length, 11);
+
     const item5 = await postJson('/api/get-item-by-id', { item_id: 5 });
     assert.equal(item5.status, 200);
     assert.equal(item5.json.item.name, 'Number Manipulation (10 seconds)');
     assert.equal(item5.json.item.number, 10);
+    assert.equal(item5.json.item.cost, 280);
   });
 
   it('runs server-authoritative start-game, game-batch, and add-score with anti-cheat', async () => {
     const unauthAdd = await postJson('/api/add-score', { session_id: 'fake', answers: [] }, null);
     assert.equal(unauthAdd.status, 401);
 
-    const start1 = await postJson('/api/start-game', { level_id: 1 });
+    const start1 = await postJson('/api/start-game', { level_id: 1 }); // Beginner: 60s, +5
     assert.equal(start1.status, 200);
+    assert.equal(start1.json.max_items_per_match, 3);
     assert.equal(start1.json.questions.length, 30);
     assert.equal(start1.json.rounds.length, 25);
 
@@ -191,10 +199,10 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     });
     assert.equal(earlySubmit.status, 400);
 
-    // Backdate started_at in DB to simulate completed 120s match
+    // Backdate started_at in DB to simulate completed 60s match
     await db
       .prepare('UPDATE game_sessions SET started_at = ? WHERE id = ?')
-      .bind(Date.now() - 125_000, start1.json.session_id)
+      .bind(Date.now() - 65_000, start1.json.session_id)
       .run();
 
     // Robotic constant-interval bot answers (26 identical 250ms deltas) must be rejected
@@ -211,7 +219,7 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     assert.equal(botRes.status, 400);
     assert.match(botRes.json.message, /Automated/i);
 
-    // Realistic variable-timing human answers (all 30 correct -> 30 * 4 = 120 pts)
+    // Realistic variable-timing human answers (all 30 correct -> 30 * 5 = 150 pts + 20 + 60 EXP = 230)
     let tCursor = 400;
     const humanAnswers = start1.json.questions.map((q, idx) => {
       tCursor += 380 + ((idx * 97) % 250);
@@ -228,9 +236,12 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
       answers: humanAnswers,
     });
     assert.equal(saved1.status, 200);
-    assert.equal(saved1.json.score.points, 120);
-    assert.equal(saved1.json.rewards.earned_coins, 120);
-    assert.equal(saved1.json.user.coins, 120);
+    assert.equal(saved1.json.score.points, 150);
+    assert.equal(saved1.json.rewards.earned_coins, 150);
+    assert.equal(saved1.json.rewards.earned_exp, 230); // 150 + 20 completion + 60 >=95% accuracy
+    assert.equal(saved1.json.user.coins, 150);
+    assert.equal(saved1.json.user.current_exp, 230);
+    assert.equal(saved1.json.user.target_exp, 300);
 
     // Replay on same session_id is rejected
     const replay = await postJson('/api/add-score', {
@@ -239,12 +250,12 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     });
     assert.equal(replay.status, 400);
 
-    // Second match with higher score tests level-up and public descending leaderboard
-    const start2 = await postJson('/api/start-game', { level_id: 4 }); // Expert: +16 per correct
+    // Second match with higher score tests level-up (target 300 -> Lv 2 target 600 -> Lv 3)
+    const start2 = await postJson('/api/start-game', { level_id: 4 }); // Expert: 105s, +18 per correct
     assert.equal(start2.status, 200);
     await db
       .prepare('UPDATE game_sessions SET started_at = ? WHERE id = ?')
-      .bind(Date.now() - 125_000, start2.json.session_id)
+      .bind(Date.now() - 110_000, start2.json.session_id)
       .run();
 
     let t2 = 300;
@@ -263,18 +274,19 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
       answers: answers2,
     });
     assert.equal(saved2.status, 200);
-    assert.equal(saved2.json.score.points, 28 * 16); // 448 pts -> total exp 120 + 448 = 568 -> Lv 2!
+    // 28 * 18 = 504 pts + 20 + 60 EXP = 584 -> total exp 230 + 584 = 814 (Lv1->Lv2: 300, Lv2->Lv3: 600 => remaining 514/600)
+    assert.equal(saved2.json.score.points, 504);
     assert.equal(saved2.json.rewards.leveled_up, true);
     assert.equal(saved2.json.user.level, 2);
-    assert.equal(saved2.json.user.current_exp, 68);
-    assert.equal(saved2.json.user.target_exp, 1000);
-    assert.equal(saved2.json.user.coins, 568);
+    assert.equal(saved2.json.user.current_exp, 514);
+    assert.equal(saved2.json.user.target_exp, 600);
+    assert.equal(saved2.json.user.coins, 654);
 
     const byUser = await postJson('/api/get-scores-by-user-id', { user_id: userId }, null);
     assert.equal(byUser.status, 200);
     assert.deepEqual(
       byUser.json.scores.map((s) => s.points),
-      [448, 120]
+      [504, 150]
     );
     assert.equal(byUser.json.pagination.total, 2);
     assert.equal(byUser.json.pagination.limit, 50);
@@ -288,7 +300,7 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     assert.equal(page1.status, 200);
     assert.deepEqual(
       page1.json.scores.map((s) => s.points),
-      [448]
+      [504]
     );
     assert.equal(page1.json.pagination.total_pages, 2);
     assert.equal(page1.json.pagination.has_prev, false);
@@ -302,53 +314,94 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     assert.equal(page2.status, 200);
     assert.deepEqual(
       page2.json.scores.map((s) => s.points),
-      [120]
+      [150]
     );
     assert.equal(page2.json.pagination.has_prev, true);
     assert.equal(page2.json.pagination.has_next, false);
   });
 
-  it('adds, lists, and consumes user items inside a game session with coin validation', async () => {
-    const expensive = await postJson('/api/add-user-item', { item_id: 2 });
-    assert.equal(expensive.status, 400);
-    assert.equal(expensive.json.message, 'Insufficient coins');
+  it('adds, lists, and consumes up to 3 items per session including EXTEND-TIME and DOUBLE-POINTS', async () => {
+    await db.prepare('UPDATE users SET coins = ? WHERE id = ?').bind(100, userId).run();
+    const cantAfford = await postJson('/api/add-user-item', { item_id: 2 });
+    assert.equal(cantAfford.status, 400);
+    assert.equal(cantAfford.json.message, 'Insufficient coins');
 
-    // Grant test coins before purchasing 300-coin items
-    await db.prepare('UPDATE users SET coins = ? WHERE id = ?').bind(1000, userId).run();
+    // Grant test coins before purchasing items
+    await db.prepare('UPDATE users SET coins = ? WHERE id = ?').bind(2000, userId).run();
 
-    const add1 = await postJson('/api/add-user-item', { item_id: 1 });
-    assert.equal(add1.status, 200);
-    assert.equal(add1.json.user_item.quantity, 1);
-    assert.equal(add1.json.coins, 700);
+    const addFreeze = await postJson('/api/add-user-item', { item_id: 1 }); // 180 -> 1820
+    assert.equal(addFreeze.status, 200);
+    assert.equal(addFreeze.json.coins, 1820);
 
-    const addManip = await postJson('/api/add-user-item', { item_id: 4 }); // NUMBER-MANIPULATION (5s)
+    const addManip = await postJson('/api/add-user-item', { item_id: 4 }); // 150 -> 1670
     assert.equal(addManip.status, 200);
-    assert.equal(addManip.json.coins, 400);
+
+    const addExtend = await postJson('/api/add-user-item', { item_id: 7 }); // EXTEND-TIME +15s, 220 -> 1450
+    assert.equal(addExtend.status, 200);
+
+    const addDouble = await postJson('/api/add-user-item', { item_id: 9 }); // DOUBLE-POINTS 10s, 250 -> 1200
+    assert.equal(addDouble.status, 200);
+    assert.equal(addDouble.json.coins, 1200);
 
     const sessionRes = await postJson('/api/start-game', { level_id: 1 });
     assert.equal(sessionRes.status, 200);
 
-    const useFreeze = await postJson('/api/use-user-item', {
-      item_id: 1,
-      session_id: sessionRes.json.session_id,
-    });
-    assert.equal(useFreeze.status, 200);
+    assert.equal(
+      (await postJson('/api/use-user-item', { item_id: 1, session_id: sessionRes.json.session_id })).status,
+      200
+    );
+    assert.equal(
+      (await postJson('/api/use-user-item', { item_id: 7, session_id: sessionRes.json.session_id })).status,
+      200
+    );
+    assert.equal(
+      (await postJson('/api/use-user-item', { item_id: 9, session_id: sessionRes.json.session_id })).status,
+      200
+    );
 
-    const useManip = await postJson('/api/use-user-item', {
+    // 4th item in the same match must be rejected without consuming inventory
+    const fourthUse = await postJson('/api/use-user-item', {
       item_id: 4,
       session_id: sessionRes.json.session_id,
     });
-    assert.equal(useManip.status, 200);
+    assert.equal(fourthUse.status, 400);
+    assert.equal(fourthUse.json.code, 'MAX_ITEMS_REACHED');
 
-    // Check recorded session item uses
     const uses = await db
       .prepare('SELECT item_type FROM session_item_uses WHERE session_id = ?')
       .bind(sessionRes.json.session_id)
       .all();
-    assert.equal(uses.results.length, 2);
+    assert.equal(uses.results.length, 3);
 
+    // Unspent NUMBER-MANIPULATION (item 4) remains in inventory
     const listAfterUse = await postJson('/api/get-all-user-items', {});
-    assert.equal(listAfterUse.json.userItems.length, 0);
+    assert.equal(listAfterUse.json.userItems.length, 1);
+    assert.equal(listAfterUse.json.userItems[0].item_id, 4);
+
+    // Backdate started_at by 76s (> 60s base + 15s EXTEND-TIME = 75s) and verify DOUBLE-POINTS applies 2x points
+    await db
+      .prepare('UPDATE game_sessions SET started_at = ? WHERE id = ?')
+      .bind(Date.now() - 76_000, sessionRes.json.session_id)
+      .run();
+
+    const q0 = sessionRes.json.questions[0];
+    const q1 = sessionRes.json.questions[1];
+    const q2 = sessionRes.json.questions[2];
+    const c0 = sessionRes.json.rounds[0].c;
+    // q0 at t=1100ms (during DOUBLE-POINTS 0..10s -> +10),
+    // q1 at t=20000ms (after DOUBLE-POINTS expires -> +5),
+    // q2 wrong at t=75600ms (-1 normal penalty) => 14 pts
+    const doubleEval = await postJson('/api/add-score', {
+      session_id: sessionRes.json.session_id,
+      answers: [
+        { q: q0.i, r: 0, a: (q0.a + q0.b + c0) % 10, t: 1_100 },
+        { q: q1.i, r: 0, a: (q1.a + q1.b + c0) % 10, t: 20_000 },
+        { q: q2.i, r: 0, a: ((q2.a + q2.b + c0) % 10 + 1) % 10, t: 75_600 },
+      ],
+    });
+    assert.equal(doubleEval.status, 200);
+    assert.equal(doubleEval.json.score.points, 14);
+    assert.equal(doubleEval.json.rewards.exp_breakdown.completion_bonus, 0); // <10 answers
   });
 
   it('supports forgot-password, verify-reset-code, and reset-password with OTP', async () => {

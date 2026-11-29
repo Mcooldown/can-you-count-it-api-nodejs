@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { MAX_EXTEND_SECONDS_PER_MATCH, MAX_ITEMS_PER_MATCH } from '../lib/gameEngine.js';
 import { parseIntStrict, validate } from '../lib/validation.js';
 import { requireAuth } from '../middleware/requireAuth.js';
 
@@ -115,6 +116,52 @@ userItemRoutes.post('/use-user-item', async (c) => {
     return c.json({ success: false, message: 'User item not found' }, 404);
   }
 
+  let activeSession = null;
+  if (sessionId && item) {
+    activeSession = await c.env.DB.prepare(
+      'SELECT id, started_at, finished_at FROM game_sessions WHERE id = ? AND user_id = ?'
+    )
+      .bind(sessionId, user.id)
+      .first();
+
+    if (!activeSession || activeSession.finished_at !== null) {
+      return c.json({ success: false, message: 'Invalid or finished game session' }, 400);
+    }
+
+    const { results: usedInSession } = await c.env.DB.prepare(
+      'SELECT item_type, duration_seconds FROM session_item_uses WHERE session_id = ?'
+    )
+      .bind(activeSession.id)
+      .all();
+
+    if (usedInSession.length >= MAX_ITEMS_PER_MATCH) {
+      return c.json(
+        {
+          success: false,
+          code: 'MAX_ITEMS_REACHED',
+          message: `Maximum ${MAX_ITEMS_PER_MATCH} items allowed per match`,
+        },
+        400
+      );
+    }
+
+    if (item.type === 'EXTEND-TIME') {
+      const currentExtend = usedInSession
+        .filter((u) => u.item_type === 'EXTEND-TIME')
+        .reduce((sum, u) => sum + Number(u.duration_seconds || 0), 0);
+      if (currentExtend >= MAX_EXTEND_SECONDS_PER_MATCH) {
+        return c.json(
+          {
+            success: false,
+            code: 'MAX_EXTEND_REACHED',
+            message: `Time extension limit (+${MAX_EXTEND_SECONDS_PER_MATCH}s) reached for this match`,
+          },
+          400
+        );
+      }
+    }
+  }
+
   const nextQty = existing.quantity - 1;
   if (nextQty <= 0) {
     await c.env.DB.prepare('DELETE FROM user_items WHERE id = ?').bind(existing.id).run();
@@ -125,22 +172,14 @@ userItemRoutes.post('/use-user-item', async (c) => {
       .run();
   }
 
-  if (sessionId && item) {
-    const session = await c.env.DB.prepare(
-      'SELECT id, started_at, finished_at FROM game_sessions WHERE id = ? AND user_id = ?'
+  if (activeSession && item) {
+    const usedAtMs = Math.max(0, Date.now() - activeSession.started_at);
+    await c.env.DB.prepare(
+      `INSERT INTO session_item_uses (session_id, user_id, item_id, item_type, duration_seconds, used_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?)`
     )
-      .bind(sessionId, user.id)
-      .first();
-
-    if (session && session.finished_at === null) {
-      const usedAtMs = Math.max(0, Date.now() - session.started_at);
-      await c.env.DB.prepare(
-        `INSERT INTO session_item_uses (session_id, user_id, item_id, item_type, duration_seconds, used_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      )
-        .bind(session.id, user.id, item.id, item.type, item.number, usedAtMs)
-        .run();
-    }
+      .bind(activeSession.id, user.id, item.id, item.type, item.number, usedAtMs)
+      .run();
   }
 
   return c.json({ success: true, message: 'User item used' });

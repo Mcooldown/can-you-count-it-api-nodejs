@@ -170,8 +170,8 @@ authRoutes.post('/verify-email', async (c) => {
 
   const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const insertResult = await c.env.DB.prepare(
-    `INSERT INTO users (username, email, password, email_verified_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
+    `INSERT INTO users (username, email, password, target_exp, email_verified_at, created_at, updated_at)
+     VALUES (?, ?, ?, 300, ?, ?, ?)`
   )
     .bind(pending.username, pending.email, pending.password_hash, nowIso, nowIso, nowIso)
     .run();

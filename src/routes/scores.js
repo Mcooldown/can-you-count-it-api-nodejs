@@ -1,7 +1,12 @@
 import { Hono } from 'hono';
 import { USER_PUBLIC_COLUMNS } from '../lib/auth.js';
 import { parseBody } from '../lib/body.js';
-import { evaluateMatchAnswers, generateBatch } from '../lib/gameEngine.js';
+import {
+  MAX_EXTEND_SECONDS_PER_MATCH,
+  MAX_ITEMS_PER_MATCH,
+  evaluateMatchAnswers,
+  generateBatch,
+} from '../lib/gameEngine.js';
 import { parseIntStrict, validate } from '../lib/validation.js';
 import { requireAuth } from '../middleware/requireAuth.js';
 
@@ -183,6 +188,8 @@ scoreRoutes.post('/start-game', requireAuth, async (c) => {
     questions,
     rounds,
     batch_size: QUESTION_BATCH_SIZE,
+    max_items_per_match: MAX_ITEMS_PER_MATCH,
+    max_extend_seconds: MAX_EXTEND_SECONDS_PER_MATCH,
   });
 });
 
@@ -246,6 +253,16 @@ scoreRoutes.post('/game-batch', requireAuth, async (c) => {
   return c.json({ success: true, questions, rounds });
 });
 
+function appendStackedWindow(windows, usedAtMs, durationSeconds) {
+  const durationMs = durationSeconds * 1000;
+  const last = windows[windows.length - 1];
+  if (last && usedAtMs <= last.endMs) {
+    last.endMs += durationMs;
+  } else {
+    windows.push({ startMs: usedAtMs, endMs: usedAtMs + durationMs });
+  }
+}
+
 scoreRoutes.post('/add-score', requireAuth, async (c) => {
   const body = c.get('body') || {};
   const authUser = c.get('user');
@@ -287,11 +304,6 @@ scoreRoutes.post('/add-score', requireAuth, async (c) => {
   }
 
   const nowMs = Date.now();
-  const minPlayMs = Math.max(0, (level.play_time - 4) * 1000);
-  if (nowMs - session.started_at < minPlayMs) {
-    return c.json({ success: false, message: 'Game session completed too early' }, 400);
-  }
-
   const { results: itemUses } = await c.env.DB.prepare(
     'SELECT item_type, duration_seconds, used_at_ms FROM session_item_uses WHERE session_id = ? ORDER BY used_at_ms ASC'
   )
@@ -299,16 +311,26 @@ scoreRoutes.post('/add-score', requireAuth, async (c) => {
     .all();
 
   let totalFreezeSeconds = 0;
+  let totalExtendSeconds = 0;
   const manipWindows = [];
+  const doublePointWindows = [];
+
   for (const use of itemUses) {
     if (use.item_type === 'FREEZE') {
       totalFreezeSeconds += use.duration_seconds;
+    } else if (use.item_type === 'EXTEND-TIME') {
+      totalExtendSeconds += use.duration_seconds;
     } else if (use.item_type === 'NUMBER-MANIPULATION') {
-      manipWindows.push({
-        startMs: use.used_at_ms,
-        endMs: use.used_at_ms + use.duration_seconds * 1000,
-      });
+      appendStackedWindow(manipWindows, use.used_at_ms, use.duration_seconds);
+    } else if (use.item_type === 'DOUBLE-POINTS') {
+      appendStackedWindow(doublePointWindows, use.used_at_ms, use.duration_seconds);
     }
+  }
+
+  const effectiveExtend = Math.min(MAX_EXTEND_SECONDS_PER_MATCH, totalExtendSeconds);
+  const minPlayMs = Math.max(0, (level.play_time + effectiveExtend - 4) * 1000);
+  if (nowMs - session.started_at < minPlayMs) {
+    return c.json({ success: false, message: 'Game session completed too early' }, 400);
   }
 
   const evaluation = evaluateMatchAnswers({
@@ -317,7 +339,9 @@ scoreRoutes.post('/add-score', requireAuth, async (c) => {
     issuedRounds: session.issued_rounds,
     level,
     totalFreezeSeconds,
+    totalExtendSeconds: effectiveExtend,
     manipWindows,
+    doublePointWindows,
     answers: body.answers,
   });
 
@@ -352,17 +376,25 @@ scoreRoutes.post('/add-score', requireAuth, async (c) => {
     .bind(authUser.id)
     .first();
 
-  const earned = Math.max(0, points);
+  const earnedCoins = Math.max(0, points);
+  const totalAnswered = evaluation.correctCount + evaluation.incorrectCount;
+  const accuracyPct =
+    totalAnswered > 0 ? Math.round((evaluation.correctCount / totalAnswered) * 100) : 0;
+  const completionBonusExp = totalAnswered >= 10 ? 20 : 0;
+  const accuracyBonusExp =
+    totalAnswered >= 10 ? (accuracyPct >= 95 ? 60 : accuracyPct >= 85 ? 30 : 0) : 0;
+  const earnedExp = earnedCoins + completionBonusExp + accuracyBonusExp;
+
   const prevLevel = user.level || 1;
   let nextLevel = prevLevel;
-  let nextExp = (user.current_exp || 0) + earned;
-  let nextTargetExp = user.target_exp || 500;
-  const nextCoins = (user.coins || 0) + earned;
+  let nextExp = (user.current_exp || 0) + earnedExp;
+  let nextTargetExp = user.target_exp || 300;
+  const nextCoins = (user.coins || 0) + earnedCoins;
 
   while (nextExp >= nextTargetExp) {
     nextExp -= nextTargetExp;
     nextLevel += 1;
-    nextTargetExp = 500 * nextLevel;
+    nextTargetExp = 300 * nextLevel;
   }
 
   await c.env.DB.prepare(
@@ -390,8 +422,14 @@ scoreRoutes.post('/add-score', requireAuth, async (c) => {
       incorrect_count: evaluation.incorrectCount,
     },
     rewards: {
-      earned_coins: earned,
-      earned_exp: earned,
+      earned_coins: earnedCoins,
+      earned_exp: earnedExp,
+      exp_breakdown: {
+        base_exp: earnedCoins,
+        completion_bonus: completionBonusExp,
+        accuracy_bonus: accuracyBonusExp,
+        accuracy_percent: accuracyPct,
+      },
       leveled_up: nextLevel > prevLevel,
     },
     user: updatedUser,

@@ -2,6 +2,18 @@
  * Deterministic PRNG + question/round generator & anti-bot validator for server-scored matches.
  */
 
+export const MAX_ITEMS_PER_MATCH = 3;
+export const MAX_EXTEND_SECONDS_PER_MATCH = 60;
+
+// Grace window around client-side buff activation vs async `/api/use-user-item` timestamp
+const BUFF_ASYNC_GRACE_MS = 1500;
+
+function isWithinWindows(windows, timestampMs) {
+  return windows.some(
+    (win) => timestampMs >= win.startMs - BUFF_ASYNC_GRACE_MS && timestampMs <= win.endMs + BUFF_ASYNC_GRACE_MS
+  );
+}
+
 function fnv1a32(str) {
   let hash = 0x811c9dc5;
   for (let i = 0; i < str.length; i += 1) {
@@ -65,15 +77,18 @@ export function evaluateMatchAnswers({
   issuedQuestions,
   issuedRounds,
   level,
-  totalFreezeSeconds,
-  manipWindows,
+  totalFreezeSeconds = 0,
+  totalExtendSeconds = 0,
+  manipWindows = [],
+  doublePointWindows = [],
   answers,
 }) {
   if (!Array.isArray(answers)) {
     return { ok: false, message: 'Answers must be an array' };
   }
 
-  const maxAllowedMs = (level.play_time + totalFreezeSeconds + 6) * 1000;
+  const effectiveExtend = Math.min(MAX_EXTEND_SECONDS_PER_MATCH, totalExtendSeconds);
+  const maxAllowedMs = (level.play_time + totalFreezeSeconds + effectiveExtend + 8) * 1000;
   let prevTime = -1;
   const intervals = [];
 
@@ -149,17 +164,16 @@ export function evaluateMatchAnswers({
     const qObj = generateQuestionAt(seed, entry.q);
     const rObj = generateRoundAt(seed, entry.r);
 
-    // Allow a 1500ms grace around item activation windows to account for async API logging
-    const isManipActive = manipWindows.some(
-      (win) => entry.t >= win.startMs - 1500 && entry.t <= win.endMs + 1500
-    );
+    const isManipActive = isWithinWindows(manipWindows, entry.t);
+    const isDoubleActive = isWithinWindows(doublePointWindows, entry.t);
 
     const expected = isManipActive
       ? (qObj.ea + qObj.eb + rObj.ec) % 10
       : (qObj.a + qObj.b + rObj.c) % 10;
 
     if (entry.a === expected) {
-      score += level.correct_score;
+      const gain = isDoubleActive ? level.correct_score * 2 : level.correct_score;
+      score += gain;
       correctCount += 1;
     } else {
       score = Math.max(0, score - level.incorrect_score);
