@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { USER_PUBLIC_COLUMNS } from '../lib/auth.js';
 import { parseBody } from '../lib/body.js';
 import { parseIntStrict, validate } from '../lib/validation.js';
 import { requireAuth } from '../middleware/requireAuth.js';
@@ -86,7 +87,11 @@ scoreRoutes.post('/add-score', requireAuth, async (c) => {
 
   const [level, user] = await Promise.all([
     c.env.DB.prepare('SELECT id FROM levels WHERE id = ?').bind(levelId).first(),
-    c.env.DB.prepare('SELECT id FROM users WHERE id = ?').bind(userId).first(),
+    c.env.DB.prepare(
+      'SELECT id, level, current_exp, target_exp, coins FROM users WHERE id = ?'
+    )
+      .bind(userId)
+      .first(),
   ]);
 
   if (!level || !user) {
@@ -101,11 +106,46 @@ scoreRoutes.post('/add-score', requireAuth, async (c) => {
     .bind(userId, levelId, points, now, now)
     .run();
 
-  const score = await c.env.DB.prepare('SELECT * FROM scores WHERE id = ?')
-    .bind(result.meta?.last_row_id)
-    .first();
+  const earned = Math.max(0, points);
+  const prevLevel = user.level || 1;
+  let nextLevel = prevLevel;
+  let nextExp = (user.current_exp || 0) + earned;
+  let nextTargetExp = user.target_exp || 500;
+  const nextCoins = (user.coins || 0) + earned;
 
-  return c.json({ success: true, score });
+  while (nextExp >= nextTargetExp) {
+    nextExp -= nextTargetExp;
+    nextLevel += 1;
+    nextTargetExp = 500 * nextLevel;
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE users
+     SET level = ?, current_exp = ?, target_exp = ?, coins = ?, updated_at = ?
+     WHERE id = ?`
+  )
+    .bind(nextLevel, nextExp, nextTargetExp, nextCoins, now, user.id)
+    .run();
+
+  const [score, updatedUser] = await Promise.all([
+    c.env.DB.prepare('SELECT * FROM scores WHERE id = ?')
+      .bind(result.meta?.last_row_id)
+      .first(),
+    c.env.DB.prepare(`SELECT ${USER_PUBLIC_COLUMNS} FROM users WHERE id = ?`)
+      .bind(user.id)
+      .first(),
+  ]);
+
+  return c.json({
+    success: true,
+    score,
+    rewards: {
+      earned_coins: earned,
+      earned_exp: earned,
+      leveled_up: nextLevel > prevLevel,
+    },
+    user: updatedUser,
+  });
 });
 
 scoreRoutes.on(['GET', 'POST'], '/get-scores-by-id', async (c) => {

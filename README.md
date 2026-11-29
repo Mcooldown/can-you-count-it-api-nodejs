@@ -55,11 +55,12 @@ No credit card is required on Cloudflare Workers Free (up to **100,000 requests/
    npm run db:migrate:remote
    ```
 
-4. **Set your production `JWT_SECRET`:**
+4. **Set your production secrets (`JWT_SECRET` and `RESEND_API_KEY`):**
    ```bash
    npx wrangler secret put JWT_SECRET
+   npx wrangler secret put RESEND_API_KEY
    ```
-   *(Enter a strong random string, e.g., 32+ characters.)*
+   *(For `RESEND_API_KEY`, create a free API key at [resend.com](https://resend.com). Update `RESEND_FROM_EMAIL` in `wrangler.toml` if you verify a custom sending domain.)*
 
 5. **Deploy:**
    ```bash
@@ -79,6 +80,8 @@ A workflow is included at [.github/workflows/deploy.yml](.github/workflows/deplo
 | Health | `GET /api/health` | Public |
 | Auth | `POST /api/add-user` | Public |
 | Auth | `POST /api/authenticate-user` | Public |
+| Auth | `POST /api/forgot-password` | Public |
+| Auth | `POST /api/reset-password` | Public |
 | Auth | `POST /api/logout` | Bearer JWT |
 | Auth | `POST /api/get-auth-user` | Bearer JWT |
 | Levels | `GET/POST /api/get-all-levels` | Public |

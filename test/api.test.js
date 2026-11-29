@@ -24,6 +24,10 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
       DB: db,
       JWT_SECRET: 'test-jwt-secret-key-at-least-32-chars',
       JWT_TTL_SECONDS: '3600',
+      sentEmails: [],
+      EMAIL_SENDER: async (payload) => {
+        env.sentEmails.push(payload);
+      },
     };
   });
 
@@ -166,9 +170,19 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     const added1 = await postJson('/api/add-score', { user_id: userId, level_id: 1, score: 120 });
     assert.equal(added1.status, 200);
     assert.equal(added1.json.score.points, 120);
+    assert.equal(added1.json.rewards.earned_coins, 120);
+    assert.equal(added1.json.rewards.earned_exp, 120);
+    assert.equal(added1.json.rewards.leveled_up, false);
+    assert.equal(added1.json.user.coins, 120);
+    assert.equal(added1.json.user.current_exp, 120);
 
-    const added2 = await postJson('/api/add-score', { user_id: userId, level_id: 1, score: 250 });
+    const added2 = await postJson('/api/add-score', { user_id: userId, level_id: 1, score: 450 });
     assert.equal(added2.status, 200);
+    assert.equal(added2.json.rewards.leveled_up, true);
+    assert.equal(added2.json.user.level, 2);
+    assert.equal(added2.json.user.current_exp, 70);
+    assert.equal(added2.json.user.target_exp, 1000);
+    assert.equal(added2.json.user.coins, 570);
 
     const byId = await postJson('/api/get-scores-by-id', { score_id: added1.json.score.id }, null);
     assert.equal(byId.status, 200);
@@ -177,7 +191,7 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     const byLevel = await postJson('/api/get-scores-by-level-id', { level_id: 1, total: 1 }, null);
     assert.equal(byLevel.status, 200);
     assert.equal(byLevel.json.scores.length, 1);
-    assert.equal(byLevel.json.scores[0].points, 250);
+    assert.equal(byLevel.json.scores[0].points, 450);
     assert.equal(byLevel.json.scores[0].user.username, 'player1');
     assert.equal(byLevel.json.scores[0].level.name, 'Beginner');
 
@@ -190,23 +204,23 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     assert.equal(byLevelGetJson.scores.length, 2);
     assert.deepEqual(
       byLevelGetJson.scores.map((s) => s.points),
-      [250, 120]
+      [450, 120]
     );
 
     const byUser = await postJson('/api/get-scores-by-user-id', { user_id: userId }, null);
     assert.equal(byUser.status, 200);
     assert.deepEqual(
       byUser.json.scores.map((s) => s.points),
-      [250, 120]
+      [450, 120]
     );
   });
 
   it('adds, lists, and consumes user items with coin validation', async () => {
-    const insufficient = await postJson('/api/add-user-item', { item_id: 1 });
-    assert.equal(insufficient.status, 400);
-    assert.equal(insufficient.json.message, 'Insufficient coins');
+    const expensive = await postJson('/api/add-user-item', { item_id: 2 });
+    assert.equal(expensive.status, 400);
+    assert.equal(expensive.json.message, 'Insufficient coins');
 
-    // Grant test coins to player1 before purchasing
+    // Grant test coins to player1 before purchasing two 300-coin items
     await db.prepare('UPDATE users SET coins = ? WHERE id = ?').bind(1000, userId).run();
 
     const add1 = await postJson('/api/add-user-item', { item_id: 1 });
@@ -238,6 +252,47 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
 
     const useMissing = await postJson('/api/use-user-item', { item_id: 1 });
     assert.equal(useMissing.status, 404);
+  });
+
+  it('supports forgot-password and reset-password with OTP', async () => {
+    const forgot = await postJson(
+      '/api/forgot-password',
+      { email: 'player1@example.com' },
+      null
+    );
+    assert.equal(forgot.status, 200);
+    assert.equal(env.sentEmails.length, 1);
+    const otpCode = env.sentEmails[0].code;
+    assert.match(otpCode, /^\d{6}$/);
+
+    const badReset = await postJson(
+      '/api/reset-password',
+      { email: 'player1@example.com', code: '000000', password: 'newpassword123' },
+      null
+    );
+    assert.equal(badReset.status, 400);
+
+    const goodReset = await postJson(
+      '/api/reset-password',
+      { email: 'player1@example.com', code: otpCode, password: 'newpassword123' },
+      null
+    );
+    assert.equal(goodReset.status, 200);
+
+    const oldLogin = await postJson(
+      '/api/authenticate-user',
+      { username: 'player1', password: 'secret123' },
+      null
+    );
+    assert.equal(oldLogin.status, 401);
+
+    const newLogin = await postJson(
+      '/api/authenticate-user',
+      { username: 'player1@example.com', password: 'newpassword123' },
+      null
+    );
+    assert.equal(newLogin.status, 200);
+    assert.equal(typeof newLogin.json.token, 'string');
   });
 
   it('revokes token on /api/logout and rejects subsequent requests', async () => {
