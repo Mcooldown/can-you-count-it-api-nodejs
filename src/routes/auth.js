@@ -13,18 +13,24 @@ export const authRoutes = new Hono();
 
 authRoutes.post('/add-user', async (c) => {
   const body = await parseBody(c);
-  const { valid, errors } = validate(body, {
-    username: { required: true, type: 'string' },
-    email: { required: true, type: 'email' },
-    password: { required: true, type: 'string', min: 6, max: 50 },
-  });
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+
+  const { valid, errors } = validate(
+    { ...body, username, email },
+    {
+      username: { required: true, type: 'string' },
+      email: { required: true, type: 'email' },
+      password: { required: true, type: 'string', min: 6, max: 50 },
+    }
+  );
 
   if (!valid) {
     return c.json({ success: false, errors }, 400);
   }
 
   const existingUsername = await c.env.DB.prepare('SELECT id FROM users WHERE username = ?')
-    .bind(body.username)
+    .bind(username)
     .first();
   if (existingUsername) {
     return c.json(
@@ -33,8 +39,8 @@ authRoutes.post('/add-user', async (c) => {
     );
   }
 
-  const existingEmail = await c.env.DB.prepare('SELECT id FROM users WHERE email = ?')
-    .bind(body.email)
+  const existingEmail = await c.env.DB.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)')
+    .bind(email)
     .first();
   if (existingEmail) {
     return c.json(
@@ -50,7 +56,7 @@ authRoutes.post('/add-user', async (c) => {
     `INSERT INTO users (username, email, password, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?)`
   )
-    .bind(body.username, body.email, passwordHash, now, now)
+    .bind(username, email, passwordHash, now, now)
     .run();
 
   const userId = result.meta?.last_row_id;
@@ -63,10 +69,16 @@ authRoutes.post('/add-user', async (c) => {
 
 authRoutes.post('/authenticate-user', async (c) => {
   const body = await parseBody(c);
-  const { valid, errors } = validate(body, {
-    username: { required: true, type: 'string' },
-    password: { required: true, type: 'string' },
-  });
+  const rawIdentifier = body.identifier ?? body.username ?? body.email;
+  const identifier = typeof rawIdentifier === 'string' ? rawIdentifier.trim() : rawIdentifier;
+
+  const { valid, errors } = validate(
+    { ...body, username: identifier },
+    {
+      username: { required: true, type: 'string' },
+      password: { required: true, type: 'string' },
+    }
+  );
 
   if (!valid) {
     return c.json({ success: false, errors }, 400);
@@ -77,8 +89,10 @@ authRoutes.post('/authenticate-user', async (c) => {
     return c.json({ success: false, message: 'JWT_SECRET is not configured' }, 500);
   }
 
-  const user = await c.env.DB.prepare('SELECT id, password FROM users WHERE username = ?')
-    .bind(body.username)
+  const user = await c.env.DB.prepare(
+    'SELECT id, password FROM users WHERE username = ? OR LOWER(email) = LOWER(?)'
+  )
+    .bind(identifier, identifier)
     .first();
 
   if (!user || !(await verifyPassword(body.password, user.password))) {

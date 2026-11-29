@@ -32,6 +32,24 @@ userItemRoutes.post('/add-user-item', async (c) => {
   const itemId = parseIntStrict(body.item_id);
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 
+  const item = await c.env.DB.prepare('SELECT id, cost FROM items WHERE id = ?')
+    .bind(itemId)
+    .first();
+  if (!item) {
+    return c.json({ success: false, message: 'User or item not found' }, 404);
+  }
+
+  // Atomically deduct coins only if the user has sufficient balance
+  const deductResult = await c.env.DB.prepare(
+    'UPDATE users SET coins = coins - ?, updated_at = ? WHERE id = ? AND coins >= ?'
+  )
+    .bind(item.cost, now, user.id, item.cost)
+    .run();
+
+  if (!deductResult.meta || deductResult.meta.changes === 0) {
+    return c.json({ success: false, message: 'Insufficient coins' }, 400);
+  }
+
   const existing = await c.env.DB.prepare(
     'SELECT * FROM user_items WHERE user_id = ? AND item_id = ?'
   )
@@ -48,11 +66,6 @@ userItemRoutes.post('/add-user-item', async (c) => {
       .bind(existing.id)
       .first();
   } else {
-    const item = await c.env.DB.prepare('SELECT id FROM items WHERE id = ?').bind(itemId).first();
-    if (!item) {
-      return c.json({ success: false, message: 'User or item not found' }, 404);
-    }
-
     const result = await c.env.DB.prepare(
       `INSERT INTO user_items (user_id, item_id, quantity, created_at, updated_at)
        VALUES (?, ?, 1, ?, ?)`
@@ -65,7 +78,15 @@ userItemRoutes.post('/add-user-item', async (c) => {
       .first();
   }
 
-  return c.json({ success: true, user_item: userItem });
+  const updatedUser = await c.env.DB.prepare('SELECT coins FROM users WHERE id = ?')
+    .bind(user.id)
+    .first();
+
+  return c.json({
+    success: true,
+    user_item: userItem,
+    coins: updatedUser ? updatedUser.coins : 0,
+  });
 });
 
 userItemRoutes.post('/use-user-item', async (c) => {

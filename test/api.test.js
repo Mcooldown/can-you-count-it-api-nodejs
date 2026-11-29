@@ -93,6 +93,14 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     );
     assert.equal(invalid.status, 401);
 
+    const loginByEmail = await postJson(
+      '/api/authenticate-user',
+      { username: 'PLAYER1@EXAMPLE.COM', password: 'secret123' },
+      null
+    );
+    assert.equal(loginByEmail.status, 200);
+    assert.equal(loginByEmail.json.success, true);
+
     const login = await postJson(
       '/api/authenticate-user',
       { username: 'player1', password: 'secret123' },
@@ -193,14 +201,23 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     );
   });
 
-  it('adds, lists, and consumes user items', async () => {
+  it('adds, lists, and consumes user items with coin validation', async () => {
+    const insufficient = await postJson('/api/add-user-item', { item_id: 1 });
+    assert.equal(insufficient.status, 400);
+    assert.equal(insufficient.json.message, 'Insufficient coins');
+
+    // Grant test coins to player1 before purchasing
+    await db.prepare('UPDATE users SET coins = ? WHERE id = ?').bind(1000, userId).run();
+
     const add1 = await postJson('/api/add-user-item', { item_id: 1 });
     assert.equal(add1.status, 200);
     assert.equal(add1.json.user_item.quantity, 1);
+    assert.equal(add1.json.coins, 700);
 
     const add2 = await postJson('/api/add-user-item', { item_id: 1 });
     assert.equal(add2.status, 200);
     assert.equal(add2.json.user_item.quantity, 2);
+    assert.equal(add2.json.coins, 400);
 
     const list = await postJson('/api/get-all-user-items', {});
     assert.equal(list.status, 200);
