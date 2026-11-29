@@ -228,6 +228,46 @@ authRoutes.post('/forgot-password', async (c) => {
   });
 });
 
+async function findValidResetRecord(db, email, code) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const codeHash = await sha256Hex(code);
+  return db
+    .prepare(
+      `SELECT id, user_id
+       FROM password_resets
+       WHERE LOWER(email) = LOWER(?) AND code_hash = ? AND used_at IS NULL AND expires_at >= ?
+       ORDER BY id DESC
+       LIMIT 1`
+    )
+    .bind(email, codeHash, nowSec)
+    .first();
+}
+
+authRoutes.post('/verify-reset-code', async (c) => {
+  const body = await parseBody(c);
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const code = typeof body.code === 'string' ? body.code.trim() : '';
+
+  const { valid, errors } = validate(
+    { email, code },
+    {
+      email: { required: true, type: 'email' },
+      code: { required: true, type: 'string', min: 6, max: 6 },
+    }
+  );
+
+  if (!valid) {
+    return c.json({ success: false, errors }, 400);
+  }
+
+  const resetRecord = await findValidResetRecord(c.env.DB, email, code);
+  if (!resetRecord) {
+    return c.json({ success: false, message: 'Invalid or expired reset code' }, 400);
+  }
+
+  return c.json({ success: true, message: 'Reset code verified' });
+});
+
 authRoutes.post('/reset-password', async (c) => {
   const body = await parseBody(c);
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
@@ -246,18 +286,7 @@ authRoutes.post('/reset-password', async (c) => {
     return c.json({ success: false, errors }, 400);
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
-  const codeHash = await sha256Hex(code);
-
-  const resetRecord = await c.env.DB.prepare(
-    `SELECT id, user_id
-     FROM password_resets
-     WHERE LOWER(email) = LOWER(?) AND code_hash = ? AND used_at IS NULL AND expires_at >= ?
-     ORDER BY id DESC
-     LIMIT 1`
-  )
-    .bind(email, codeHash, nowSec)
-    .first();
+  const resetRecord = await findValidResetRecord(c.env.DB, email, code);
 
   if (!resetRecord) {
     return c.json({ success: false, message: 'Invalid or expired reset code' }, 400);

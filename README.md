@@ -81,6 +81,7 @@ A workflow is included at [.github/workflows/deploy.yml](.github/workflows/deplo
 | Auth | `POST /api/add-user` | Public |
 | Auth | `POST /api/authenticate-user` | Public |
 | Auth | `POST /api/forgot-password` | Public |
+| Auth | `POST /api/verify-reset-code` | Public |
 | Auth | `POST /api/reset-password` | Public |
 | Auth | `POST /api/logout` | Bearer JWT |
 | Auth | `POST /api/get-auth-user` | Bearer JWT |

@@ -71,7 +71,11 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
 
     const created = await postJson(
       '/api/add-user',
-      { username: 'player1', email: 'player1@example.com', password: 'secret123' },
+      {
+        username: 'player1',
+        email: 'player1@example.com',
+        password: 'secret123',
+      },
       null
     );
     assert.equal(created.status, 200);
@@ -254,7 +258,7 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     assert.equal(useMissing.status, 404);
   });
 
-  it('supports forgot-password and reset-password with OTP', async () => {
+  it('supports forgot-password, verify-reset-code, and reset-password with OTP', async () => {
     const forgot = await postJson(
       '/api/forgot-password',
       { email: 'player1@example.com' },
@@ -265,16 +269,38 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     const otpCode = env.sentEmails[0].code;
     assert.match(otpCode, /^\d{6}$/);
 
+    const badVerify = await postJson(
+      '/api/verify-reset-code',
+      { email: 'player1@example.com', code: '000000' },
+      null
+    );
+    assert.equal(badVerify.status, 400);
+
+    const goodVerify = await postJson(
+      '/api/verify-reset-code',
+      { email: 'player1@example.com', code: otpCode },
+      null
+    );
+    assert.equal(goodVerify.status, 200);
+
     const badReset = await postJson(
       '/api/reset-password',
-      { email: 'player1@example.com', code: '000000', password: 'newpassword123' },
+      {
+        email: 'player1@example.com',
+        code: '000000',
+        password: 'newpassword123',
+      },
       null
     );
     assert.equal(badReset.status, 400);
 
     const goodReset = await postJson(
       '/api/reset-password',
-      { email: 'player1@example.com', code: otpCode, password: 'newpassword123' },
+      {
+        email: 'player1@example.com',
+        code: otpCode,
+        password: 'newpassword123',
+      },
       null
     );
     assert.equal(goodReset.status, 200);
