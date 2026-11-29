@@ -55,10 +55,12 @@ No credit card is required on Cloudflare Workers Free (up to **100,000 requests/
    npm run db:migrate:remote
    ```
 
-4. **Set your production secrets (`JWT_SECRET` and `RESEND_API_KEY`):**
+4. **Set your production secrets (`JWT_SECRET`, `RESEND_API_KEY`, and optional `TURNSTILE_SECRET_KEY`):**
    ```bash
    npx wrangler secret put JWT_SECRET
    npx wrangler secret put RESEND_API_KEY
+   # Optional (for Turnstile anti-bot protection on /api/start-game):
+   npx wrangler secret put TURNSTILE_SECRET_KEY
    ```
    *(For `RESEND_API_KEY`, create a free API key at [resend.com](https://resend.com). Update `RESEND_FROM_EMAIL` in `wrangler.toml` if you verify a custom sending domain.)*
 
@@ -79,6 +81,8 @@ A workflow is included at [.github/workflows/deploy.yml](.github/workflows/deplo
 | :--- | :--- | :--- |
 | Health | `GET /api/health` | Public |
 | Auth | `POST /api/add-user` | Public |
+| Auth | `POST /api/verify-email` | Public |
+| Auth | `POST /api/resend-verification` | Public |
 | Auth | `POST /api/authenticate-user` | Public |
 | Auth | `POST /api/forgot-password` | Public |
 | Auth | `POST /api/verify-reset-code` | Public |
@@ -87,7 +91,9 @@ A workflow is included at [.github/workflows/deploy.yml](.github/workflows/deplo
 | Auth | `POST /api/get-auth-user` | Bearer JWT |
 | Levels | `GET/POST /api/get-all-levels` | Public |
 | Levels | `GET/POST /api/get-level-by-id` | Public |
-| Scores | `POST /api/add-score` | Bearer JWT |
+| Scores | `POST /api/start-game` | Bearer JWT (Verified) |
+| Scores | `POST /api/game-batch` | Bearer JWT (Verified) |
+| Scores | `POST /api/add-score` | Bearer JWT (Verified) |
 | Scores | `GET/POST /api/get-scores-by-id` | Public |
 | Scores | `GET/POST /api/get-scores-by-level-id` | Public |
 | Scores | `GET/POST /api/get-scores-by-user-id` | Public |

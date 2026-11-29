@@ -102,11 +102,14 @@ userItemRoutes.post('/use-user-item', async (c) => {
   }
 
   const itemId = parseIntStrict(body.item_id);
-  const existing = await c.env.DB.prepare(
-    'SELECT * FROM user_items WHERE user_id = ? AND item_id = ?'
-  )
-    .bind(user.id, itemId)
-    .first();
+  const sessionId = typeof body.session_id === 'string' ? body.session_id.trim() : '';
+
+  const [existing, item] = await Promise.all([
+    c.env.DB.prepare('SELECT * FROM user_items WHERE user_id = ? AND item_id = ?')
+      .bind(user.id, itemId)
+      .first(),
+    c.env.DB.prepare('SELECT id, type, number FROM items WHERE id = ?').bind(itemId).first(),
+  ]);
 
   if (!existing) {
     return c.json({ success: false, message: 'User item not found' }, 404);
@@ -120,6 +123,24 @@ userItemRoutes.post('/use-user-item', async (c) => {
     await c.env.DB.prepare('UPDATE user_items SET quantity = ?, updated_at = ? WHERE id = ?')
       .bind(nextQty, now, existing.id)
       .run();
+  }
+
+  if (sessionId && item) {
+    const session = await c.env.DB.prepare(
+      'SELECT id, started_at, finished_at FROM game_sessions WHERE id = ? AND user_id = ?'
+    )
+      .bind(sessionId, user.id)
+      .first();
+
+    if (session && session.finished_at === null) {
+      const usedAtMs = Math.max(0, Date.now() - session.started_at);
+      await c.env.DB.prepare(
+        `INSERT INTO session_item_uses (session_id, user_id, item_id, item_type, duration_seconds, used_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+        .bind(session.id, user.id, item.id, item.type, item.number, usedAtMs)
+        .run();
+    }
   }
 
   return c.json({ success: true, message: 'User item used' });

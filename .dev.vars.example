@@ -1,3 +1,5 @@
 JWT_SECRET=change-this-to-a-long-random-secret
 RESEND_API_KEY=re_your_resend_api_key
+TURNSTILE_SECRET_KEY=optional_turnstile_secret_key
+
 

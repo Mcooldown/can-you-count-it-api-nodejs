@@ -6,10 +6,33 @@ import {
   verifyPassword,
 } from '../lib/auth.js';
 import { parseBody } from '../lib/body.js';
+import {
+  deliverEmail,
+  findValidOtpRecord,
+  generateOtpCode,
+  issueOtpEmail,
+  sha256Hex,
+} from '../lib/email.js';
 import { validate } from '../lib/validation.js';
 import { requireAuth } from '../middleware/requireAuth.js';
 
 export const authRoutes = new Hono();
+
+function hasEmailService(env) {
+  return typeof env.EMAIL_SENDER === 'function' || Boolean(env.RESEND_API_KEY);
+}
+
+async function sendRegistrationCode(env, { username, email, code }) {
+  return deliverEmail(env, {
+    purpose: 'verify-email',
+    toEmail: email,
+    username,
+    code,
+    subject: 'Can You Count It? - Verify Your Email',
+    heading: 'Complete Your Registration',
+    bodyText: 'Enter the 6-digit verification code below to create your account.',
+  });
+}
 
 authRoutes.post('/add-user', async (c) => {
   const body = await parseBody(c);
@@ -29,6 +52,13 @@ authRoutes.post('/add-user', async (c) => {
     return c.json({ success: false, errors }, 400);
   }
 
+  if (!hasEmailService(c.env)) {
+    return c.json(
+      { success: false, message: 'Email service (RESEND_API_KEY) is not configured' },
+      503
+    );
+  }
+
   const existingUsername = await c.env.DB.prepare('SELECT id FROM users WHERE username = ?')
     .bind(username)
     .first();
@@ -39,7 +69,9 @@ authRoutes.post('/add-user', async (c) => {
     );
   }
 
-  const existingEmail = await c.env.DB.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)')
+  const existingEmail = await c.env.DB.prepare(
+    'SELECT id FROM users WHERE LOWER(email) = LOWER(?)'
+  )
     .bind(email)
     .first();
   if (existingEmail) {
@@ -50,21 +82,162 @@ authRoutes.post('/add-user', async (c) => {
   }
 
   const passwordHash = await hashPassword(body.password);
-  const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const code = generateOtpCode();
+  const codeHash = await sha256Hex(code);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expiresAt = nowSec + 15 * 60;
 
-  const result = await c.env.DB.prepare(
-    `INSERT INTO users (username, email, password, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?)`
+  // Clean up expired pending registrations and any previous pending entry for this email
+  await c.env.DB.prepare(
+    'DELETE FROM pending_registrations WHERE LOWER(email) = LOWER(?) OR expires_at < ?'
   )
-    .bind(username, email, passwordHash, now, now)
+    .bind(email, nowSec)
     .run();
 
-  const userId = result.meta?.last_row_id;
+  await c.env.DB.prepare(
+    `INSERT INTO pending_registrations (username, email, password_hash, code_hash, expires_at)
+     VALUES (?, ?, ?, ?, ?)`
+  )
+    .bind(username, email, passwordHash, codeHash, expiresAt)
+    .run();
+
+  await sendRegistrationCode(c.env, { username, email, code });
+
+  return c.json({
+    success: true,
+    verification_required: true,
+    email,
+    message: 'Verification code sent to your email. Verify to finish creating your account.',
+  });
+});
+
+authRoutes.post('/verify-email', async (c) => {
+  const body = await parseBody(c);
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const code = typeof body.code === 'string' ? body.code.trim() : '';
+
+  const { valid, errors } = validate(
+    { email, code },
+    {
+      email: { required: true, type: 'email' },
+      code: { required: true, type: 'string', min: 6, max: 6 },
+    }
+  );
+
+  if (!valid) {
+    return c.json({ success: false, errors }, 400);
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const codeHash = await sha256Hex(code);
+
+  const pending = await c.env.DB.prepare(
+    `SELECT id, username, email, password_hash
+     FROM pending_registrations
+     WHERE LOWER(email) = LOWER(?) AND code_hash = ? AND expires_at >= ?
+     ORDER BY id DESC
+     LIMIT 1`
+  )
+    .bind(email, codeHash, nowSec)
+    .first();
+
+  if (!pending) {
+    return c.json({ success: false, message: 'Invalid or expired verification code' }, 400);
+  }
+
+  const [takenUsername, takenEmail] = await Promise.all([
+    c.env.DB.prepare('SELECT id FROM users WHERE username = ?').bind(pending.username).first(),
+    c.env.DB.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)')
+      .bind(pending.email)
+      .first(),
+  ]);
+
+  if (takenUsername || takenEmail) {
+    await c.env.DB.prepare('DELETE FROM pending_registrations WHERE id = ?').bind(pending.id).run();
+    return c.json(
+      {
+        success: false,
+        message: 'Username or email is already registered. Please sign up again.',
+      },
+      400
+    );
+  }
+
+  const secret = c.env.JWT_SECRET;
+  if (!secret) {
+    return c.json({ success: false, message: 'JWT_SECRET is not configured' }, 500);
+  }
+
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const insertResult = await c.env.DB.prepare(
+    `INSERT INTO users (username, email, password, email_verified_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  )
+    .bind(pending.username, pending.email, pending.password_hash, nowIso, nowIso, nowIso)
+    .run();
+
+  await c.env.DB.prepare('DELETE FROM pending_registrations WHERE id = ?').bind(pending.id).run();
+
+  const userId = insertResult.meta?.last_row_id;
   const user = await c.env.DB.prepare(`SELECT ${USER_PUBLIC_COLUMNS} FROM users WHERE id = ?`)
     .bind(userId)
     .first();
 
-  return c.json({ success: true, user });
+  const ttlSeconds = Number.parseInt(c.env.JWT_TTL_SECONDS || '3600', 10) || 3600;
+  const token = await signJwt(user.id, secret, ttlSeconds);
+
+  return c.json({
+    success: true,
+    message: 'Email verified and account created!',
+    token,
+    user,
+  });
+});
+
+authRoutes.post('/resend-verification', async (c) => {
+  const body = await parseBody(c);
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+
+  const { valid, errors } = validate({ email }, { email: { required: true, type: 'email' } });
+  if (!valid) {
+    return c.json({ success: false, errors }, 400);
+  }
+
+  if (!hasEmailService(c.env)) {
+    return c.json(
+      { success: false, message: 'Email service (RESEND_API_KEY) is not configured' },
+      503
+    );
+  }
+
+  const pending = await c.env.DB.prepare(
+    'SELECT id, username, email FROM pending_registrations WHERE LOWER(email) = LOWER(?)'
+  )
+    .bind(email)
+    .first();
+
+  if (pending) {
+    const code = generateOtpCode();
+    const codeHash = await sha256Hex(code);
+    const expiresAt = Math.floor(Date.now() / 1000) + 15 * 60;
+
+    await c.env.DB.prepare(
+      'UPDATE pending_registrations SET code_hash = ?, expires_at = ? WHERE id = ?'
+    )
+      .bind(codeHash, expiresAt, pending.id)
+      .run();
+
+    await sendRegistrationCode(c.env, {
+      username: pending.username,
+      email: pending.email,
+      code,
+    });
+  }
+
+  return c.json({
+    success: true,
+    message: 'If that registration is pending, a new verification code has been sent.',
+  });
 });
 
 authRoutes.post('/authenticate-user', async (c) => {
@@ -116,7 +289,6 @@ authRoutes.post('/logout', requireAuth, async (c) => {
     .bind(payload.jti, expiresAt)
     .run();
 
-  // Opportunistically prune expired tokens to keep the table compact
   await c.env.DB.prepare('DELETE FROM revoked_tokens WHERE expires_at < ?').bind(now).run();
 
   return c.json({ success: true, message: 'User has been logged out' });
@@ -125,49 +297,6 @@ authRoutes.post('/logout', requireAuth, async (c) => {
 authRoutes.post('/get-auth-user', requireAuth, (c) => {
   return c.json({ success: true, user: c.get('user') });
 });
-
-async function sha256Hex(value) {
-  const bytes = new TextEncoder().encode(value);
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function generateOtpCode() {
-  const arr = new Uint32Array(1);
-  crypto.getRandomValues(arr);
-  return String(100000 + (arr[0] % 900000));
-}
-
-async function sendResetEmailViaResend({ apiKey, fromEmail, toEmail, username, code }) {
-  const response = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      from: fromEmail,
-      to: [toEmail],
-      subject: 'Can You Count It? - Password Reset Code',
-      html: `
-        <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px;">
-          <h2 style="color: #0b1120; margin-bottom: 8px;">Password Reset Request</h2>
-          <p style="color: #334155;">Hi <strong>${username}</strong>,</p>
-          <p style="color: #334155;">Use the verification code below to reset your password. It expires in <strong>15 minutes</strong>.</p>
-          <div style="font-size: 32px; font-weight: bold; letter-spacing: 6px; padding: 16px; background: #f1f5f9; border-radius: 10px; text-align: center; color: #0f172a; margin: 20px 0;">
-            ${code}
-          </div>
-          <p style="color: #64748b; font-size: 13px;">If you did not request this reset, you can safely ignore this email.</p>
-        </div>
-      `,
-    }),
-  });
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`Email delivery failed (${response.status}): ${errText}`);
-  }
-}
 
 authRoutes.post('/forgot-password', async (c) => {
   const body = await parseBody(c);
@@ -178,8 +307,7 @@ authRoutes.post('/forgot-password', async (c) => {
     return c.json({ success: false, errors }, 400);
   }
 
-  const customSender = typeof c.env.EMAIL_SENDER === 'function' ? c.env.EMAIL_SENDER : null;
-  if (!customSender && !c.env.RESEND_API_KEY) {
+  if (!hasEmailService(c.env)) {
     return c.json(
       { success: false, message: 'Email service (RESEND_API_KEY) is not configured' },
       503
@@ -193,33 +321,14 @@ authRoutes.post('/forgot-password', async (c) => {
     .first();
 
   if (user) {
-    const code = generateOtpCode();
-    const codeHash = await sha256Hex(code);
-    const nowSec = Math.floor(Date.now() / 1000);
-    const expiresAt = nowSec + 15 * 60;
-
-    await c.env.DB.prepare('DELETE FROM password_resets WHERE user_id = ? AND used_at IS NULL')
-      .bind(user.id)
-      .run();
-
-    await c.env.DB.prepare(
-      'INSERT INTO password_resets (user_id, email, code_hash, expires_at) VALUES (?, ?, ?, ?)'
-    )
-      .bind(user.id, user.email, codeHash, expiresAt)
-      .run();
-
-    const fromEmail = c.env.RESEND_FROM_EMAIL || 'Can You Count It <onboarding@resend.dev>';
-    if (customSender) {
-      await customSender({ toEmail: user.email, username: user.username, code });
-    } else {
-      await sendResetEmailViaResend({
-        apiKey: c.env.RESEND_API_KEY,
-        fromEmail,
-        toEmail: user.email,
-        username: user.username,
-        code,
-      });
-    }
+    await issueOtpEmail(c.env, {
+      table: 'password_resets',
+      user,
+      purpose: 'forgot-password',
+      subject: 'Can You Count It? - Password Reset Code',
+      heading: 'Password Reset Request',
+      bodyText: 'Use the verification code below to reset your password.',
+    });
   }
 
   return c.json({
@@ -227,21 +336,6 @@ authRoutes.post('/forgot-password', async (c) => {
     message: 'If that email is registered, a 6-digit reset code has been sent.',
   });
 });
-
-async function findValidResetRecord(db, email, code) {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const codeHash = await sha256Hex(code);
-  return db
-    .prepare(
-      `SELECT id, user_id
-       FROM password_resets
-       WHERE LOWER(email) = LOWER(?) AND code_hash = ? AND used_at IS NULL AND expires_at >= ?
-       ORDER BY id DESC
-       LIMIT 1`
-    )
-    .bind(email, codeHash, nowSec)
-    .first();
-}
 
 authRoutes.post('/verify-reset-code', async (c) => {
   const body = await parseBody(c);
@@ -260,7 +354,7 @@ authRoutes.post('/verify-reset-code', async (c) => {
     return c.json({ success: false, errors }, 400);
   }
 
-  const resetRecord = await findValidResetRecord(c.env.DB, email, code);
+  const resetRecord = await findValidOtpRecord(c.env.DB, 'password_resets', email, code);
   if (!resetRecord) {
     return c.json({ success: false, message: 'Invalid or expired reset code' }, 400);
   }
@@ -286,8 +380,7 @@ authRoutes.post('/reset-password', async (c) => {
     return c.json({ success: false, errors }, 400);
   }
 
-  const resetRecord = await findValidResetRecord(c.env.DB, email, code);
-
+  const resetRecord = await findValidOtpRecord(c.env.DB, 'password_resets', email, code);
   if (!resetRecord) {
     return c.json({ success: false, message: 'Invalid or expired reset code' }, 400);
   }

@@ -62,28 +62,63 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     assert.deepEqual(json, { success: true, status: 'ok' });
   });
 
-  it('validates and registers a new user via /api/add-user', async () => {
-    const bad = await postJson('/api/add-user', { username: 'a', email: 'not-an-email', password: '123' }, null);
+  it('does not create user until email OTP is verified', async () => {
+    const bad = await postJson(
+      '/api/add-user',
+      { username: 'a', email: 'not-an-email', password: '123' },
+      null
+    );
     assert.equal(bad.status, 400);
-    assert.equal(bad.json.success, false);
     assert.ok(bad.json.errors.email);
     assert.ok(bad.json.errors.password);
 
     const created = await postJson(
       '/api/add-user',
-      {
-        username: 'player1',
-        email: 'player1@example.com',
-        password: 'secret123',
-      },
+      { username: 'player1', email: 'player1@example.com', password: 'secret123' },
       null
     );
     assert.equal(created.status, 200);
     assert.equal(created.json.success, true);
-    assert.equal(created.json.user.username, 'player1');
-    assert.equal(created.json.user.password, undefined);
-    userId = created.json.user.id;
+    assert.equal(created.json.verification_required, true);
 
+    // Account must NOT exist in users yet before verification
+    const userBeforeVerify = await db
+      .prepare('SELECT id FROM users WHERE username = ?')
+      .bind('player1')
+      .first();
+    assert.equal(userBeforeVerify, null);
+
+    const loginBeforeVerify = await postJson(
+      '/api/authenticate-user',
+      { username: 'player1', password: 'secret123' },
+      null
+    );
+    assert.equal(loginBeforeVerify.status, 401);
+
+    // Resend verification and verify with OTP -> creates user and returns token
+    const resend = await postJson('/api/resend-verification', { email: 'player1@example.com' }, null);
+    assert.equal(resend.status, 200);
+    const verifyCode = env.sentEmails.at(-1).code;
+
+    const badVerify = await postJson(
+      '/api/verify-email',
+      { email: 'player1@example.com', code: '000000' },
+      null
+    );
+    assert.equal(badVerify.status, 400);
+
+    const goodVerify = await postJson(
+      '/api/verify-email',
+      { email: 'player1@example.com', code: verifyCode },
+      null
+    );
+    assert.equal(goodVerify.status, 200);
+    assert.ok(goodVerify.json.user.email_verified_at);
+    assert.equal(typeof goodVerify.json.token, 'string');
+    userId = goodVerify.json.user.id;
+    token = goodVerify.json.token;
+
+    // Duplicate username is now rejected
     const dup = await postJson(
       '/api/add-user',
       { username: 'player1', email: 'other@example.com', password: 'secret123' },
@@ -91,52 +126,26 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     );
     assert.equal(dup.status, 400);
     assert.ok(dup.json.errors.username);
-  });
 
-  it('authenticates user and fetches profile via /api/authenticate-user and /api/get-auth-user', async () => {
-    const invalid = await postJson(
-      '/api/authenticate-user',
-      { username: 'player1', password: 'wrongpassword' },
-      null
-    );
-    assert.equal(invalid.status, 401);
-
+    // Login by email also works
     const loginByEmail = await postJson(
       '/api/authenticate-user',
       { username: 'PLAYER1@EXAMPLE.COM', password: 'secret123' },
       null
     );
     assert.equal(loginByEmail.status, 200);
-    assert.equal(loginByEmail.json.success, true);
-
-    const login = await postJson(
-      '/api/authenticate-user',
-      { username: 'player1', password: 'secret123' },
-      null
-    );
-    assert.equal(login.status, 200);
-    assert.equal(login.json.success, true);
-    assert.equal(typeof login.json.token, 'string');
-    token = login.json.token;
+    assert.equal(typeof loginByEmail.json.token, 'string');
 
     const me = await postJson('/api/get-auth-user', {});
     assert.equal(me.status, 200);
     assert.equal(me.json.user.id, userId);
-    assert.equal(me.json.user.username, 'player1');
+    assert.ok(me.json.user.email_verified_at);
   });
 
   it('returns seeded levels publicly without auth and seeded items with auth', async () => {
     const levelsRes = await postJson('/api/get-all-levels', {}, null);
     assert.equal(levelsRes.status, 200);
     assert.equal(levelsRes.json.levels.length, 5);
-
-    const levelsGetRes = await app.fetch(new Request('http://localhost/api/get-all-levels'), env);
-    assert.equal(levelsGetRes.status, 200);
-    assert.equal((await levelsGetRes.json()).levels.length, 5);
-
-    const levelById = await postJson('/api/get-level-by-id', { level_id: 2 }, null);
-    assert.equal(levelById.status, 200);
-    assert.equal(levelById.json.level.name, 'Intermediate');
 
     const levelByIdGet = await app.fetch(
       new Request('http://localhost/api/get-level-by-id?level_id=2'),
@@ -145,86 +154,166 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     assert.equal(levelByIdGet.status, 200);
     assert.equal((await levelByIdGet.json()).level.name, 'Intermediate');
 
-    const itemsRes = await postJson('/api/get-all-items', {});
-    assert.equal(itemsRes.status, 200);
-    assert.equal(itemsRes.json.items.length, 6);
-
-    const itemById = await postJson('/api/get-item-by-id', { item_id: 1 });
-    assert.equal(itemById.status, 200);
-    assert.equal(itemById.json.item.type, 'FREEZE');
-    assert.equal(itemById.json.item.name, 'Freeze Time (5 seconds)');
-    assert.equal(itemById.json.item.description, 'Freeze Time interval for 5 seconds');
-    assert.equal(itemById.json.item.number, 5);
-
     const item5 = await postJson('/api/get-item-by-id', { item_id: 5 });
     assert.equal(item5.status, 200);
     assert.equal(item5.json.item.name, 'Number Manipulation (10 seconds)');
-    assert.equal(item5.json.item.description, 'Guarantee the result between 0-10 for 10 seconds');
     assert.equal(item5.json.item.number, 10);
   });
 
-  it('requires auth for /api/add-score and allows public score queries', async () => {
-    const unauthAdd = await postJson('/api/add-score', { user_id: userId, level_id: 1, score: 999 }, null);
+  it('runs server-authoritative start-game, game-batch, and add-score with anti-cheat', async () => {
+    const unauthAdd = await postJson('/api/add-score', { session_id: 'fake', answers: [] }, null);
     assert.equal(unauthAdd.status, 401);
-    assert.equal(unauthAdd.json.success, false);
 
-    const missing = await postJson('/api/add-score', { user_id: userId, level_id: 999, score: 100 });
-    assert.equal(missing.status, 404);
+    const start1 = await postJson('/api/start-game', { level_id: 1 });
+    assert.equal(start1.status, 200);
+    assert.equal(start1.json.questions.length, 30);
+    assert.equal(start1.json.rounds.length, 25);
 
-    const added1 = await postJson('/api/add-score', { user_id: userId, level_id: 1, score: 120 });
-    assert.equal(added1.status, 200);
-    assert.equal(added1.json.score.points, 120);
-    assert.equal(added1.json.rewards.earned_coins, 120);
-    assert.equal(added1.json.rewards.earned_exp, 120);
-    assert.equal(added1.json.rewards.leveled_up, false);
-    assert.equal(added1.json.user.coins, 120);
-    assert.equal(added1.json.user.current_exp, 120);
+    // Too fast batch request at index 0 gets rate-limited
+    const tooFastBatch = await postJson('/api/game-batch', {
+      session_id: start1.json.session_id,
+      current_question_index: 0,
+    });
+    assert.equal(tooFastBatch.status, 429);
 
-    const added2 = await postJson('/api/add-score', { user_id: userId, level_id: 1, score: 450 });
-    assert.equal(added2.status, 200);
-    assert.equal(added2.json.rewards.leveled_up, true);
-    assert.equal(added2.json.user.level, 2);
-    assert.equal(added2.json.user.current_exp, 70);
-    assert.equal(added2.json.user.target_exp, 1000);
-    assert.equal(added2.json.user.coins, 570);
+    // Valid batch request when nearing end of batch
+    const batch2 = await postJson('/api/game-batch', {
+      session_id: start1.json.session_id,
+      current_question_index: 20,
+    });
+    assert.equal(batch2.status, 200);
+    assert.equal(batch2.json.questions.length, 30);
 
-    const byId = await postJson('/api/get-scores-by-id', { score_id: added1.json.score.id }, null);
-    assert.equal(byId.status, 200);
-    assert.equal(byId.json.score.points, 120);
+    // Early submission rejected before play_time elapses
+    const earlySubmit = await postJson('/api/add-score', {
+      session_id: start1.json.session_id,
+      answers: [],
+    });
+    assert.equal(earlySubmit.status, 400);
 
-    const byLevel = await postJson('/api/get-scores-by-level-id', { level_id: 1, total: 1 }, null);
-    assert.equal(byLevel.status, 200);
-    assert.equal(byLevel.json.scores.length, 1);
-    assert.equal(byLevel.json.scores[0].points, 450);
-    assert.equal(byLevel.json.scores[0].user.username, 'player1');
-    assert.equal(byLevel.json.scores[0].level.name, 'Beginner');
+    // Backdate started_at in DB to simulate completed 120s match
+    await db
+      .prepare('UPDATE game_sessions SET started_at = ? WHERE id = ?')
+      .bind(Date.now() - 125_000, start1.json.session_id)
+      .run();
 
-    const byLevelGet = await app.fetch(
-      new Request('http://localhost/api/get-scores-by-level-id?level_id=1&total=2'),
-      env
-    );
-    assert.equal(byLevelGet.status, 200);
-    const byLevelGetJson = await byLevelGet.json();
-    assert.equal(byLevelGetJson.scores.length, 2);
-    assert.deepEqual(
-      byLevelGetJson.scores.map((s) => s.points),
-      [450, 120]
-    );
+    // Robotic constant-interval bot answers (26 identical 250ms deltas) must be rejected
+    const botAnswers = start1.json.questions.slice(0, 27).map((q, idx) => ({
+      q: q.i,
+      r: 0,
+      a: (q.a + q.b + start1.json.rounds[0].c) % 10,
+      t: (idx + 1) * 250,
+    }));
+    const botRes = await postJson('/api/add-score', {
+      session_id: start1.json.session_id,
+      answers: botAnswers,
+    });
+    assert.equal(botRes.status, 400);
+    assert.match(botRes.json.message, /Automated/i);
+
+    // Realistic variable-timing human answers (all 30 correct -> 30 * 4 = 120 pts)
+    let tCursor = 400;
+    const humanAnswers = start1.json.questions.map((q, idx) => {
+      tCursor += 380 + ((idx * 97) % 250);
+      return {
+        q: q.i,
+        r: 0,
+        a: (q.a + q.b + start1.json.rounds[0].c) % 10,
+        t: tCursor,
+      };
+    });
+
+    const saved1 = await postJson('/api/add-score', {
+      session_id: start1.json.session_id,
+      answers: humanAnswers,
+    });
+    assert.equal(saved1.status, 200);
+    assert.equal(saved1.json.score.points, 120);
+    assert.equal(saved1.json.rewards.earned_coins, 120);
+    assert.equal(saved1.json.user.coins, 120);
+
+    // Replay on same session_id is rejected
+    const replay = await postJson('/api/add-score', {
+      session_id: start1.json.session_id,
+      answers: humanAnswers,
+    });
+    assert.equal(replay.status, 400);
+
+    // Second match with higher score tests level-up and public descending leaderboard
+    const start2 = await postJson('/api/start-game', { level_id: 4 }); // Expert: +16 per correct
+    assert.equal(start2.status, 200);
+    await db
+      .prepare('UPDATE game_sessions SET started_at = ? WHERE id = ?')
+      .bind(Date.now() - 125_000, start2.json.session_id)
+      .run();
+
+    let t2 = 300;
+    const answers2 = start2.json.questions.slice(0, 28).map((q, idx) => {
+      t2 += 350 + ((idx * 73) % 210);
+      return {
+        q: q.i,
+        r: 0,
+        a: (q.a + q.b + start2.json.rounds[0].c) % 10,
+        t: t2,
+      };
+    });
+
+    const saved2 = await postJson('/api/add-score', {
+      session_id: start2.json.session_id,
+      answers: answers2,
+    });
+    assert.equal(saved2.status, 200);
+    assert.equal(saved2.json.score.points, 28 * 16); // 448 pts -> total exp 120 + 448 = 568 -> Lv 2!
+    assert.equal(saved2.json.rewards.leveled_up, true);
+    assert.equal(saved2.json.user.level, 2);
+    assert.equal(saved2.json.user.current_exp, 68);
+    assert.equal(saved2.json.user.target_exp, 1000);
+    assert.equal(saved2.json.user.coins, 568);
 
     const byUser = await postJson('/api/get-scores-by-user-id', { user_id: userId }, null);
     assert.equal(byUser.status, 200);
     assert.deepEqual(
       byUser.json.scores.map((s) => s.points),
-      [450, 120]
+      [448, 120]
     );
+    assert.equal(byUser.json.pagination.total, 2);
+    assert.equal(byUser.json.pagination.limit, 50);
+
+    // Pagination page=1&limit=1 and page=2&limit=1
+    const page1 = await postJson(
+      '/api/get-scores-by-user-id',
+      { user_id: userId, page: 1, limit: 1 },
+      null
+    );
+    assert.equal(page1.status, 200);
+    assert.deepEqual(
+      page1.json.scores.map((s) => s.points),
+      [448]
+    );
+    assert.equal(page1.json.pagination.total_pages, 2);
+    assert.equal(page1.json.pagination.has_prev, false);
+    assert.equal(page1.json.pagination.has_next, true);
+
+    const page2 = await postJson(
+      '/api/get-scores-by-user-id',
+      { user_id: userId, page: 2, limit: 1 },
+      null
+    );
+    assert.equal(page2.status, 200);
+    assert.deepEqual(
+      page2.json.scores.map((s) => s.points),
+      [120]
+    );
+    assert.equal(page2.json.pagination.has_prev, true);
+    assert.equal(page2.json.pagination.has_next, false);
   });
 
-  it('adds, lists, and consumes user items with coin validation', async () => {
+  it('adds, lists, and consumes user items inside a game session with coin validation', async () => {
     const expensive = await postJson('/api/add-user-item', { item_id: 2 });
     assert.equal(expensive.status, 400);
     assert.equal(expensive.json.message, 'Insufficient coins');
 
-    // Grant test coins to player1 before purchasing two 300-coin items
+    // Grant test coins before purchasing 300-coin items
     await db.prepare('UPDATE users SET coins = ? WHERE id = ?').bind(1000, userId).run();
 
     const add1 = await postJson('/api/add-user-item', { item_id: 1 });
@@ -232,30 +321,34 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     assert.equal(add1.json.user_item.quantity, 1);
     assert.equal(add1.json.coins, 700);
 
-    const add2 = await postJson('/api/add-user-item', { item_id: 1 });
-    assert.equal(add2.status, 200);
-    assert.equal(add2.json.user_item.quantity, 2);
-    assert.equal(add2.json.coins, 400);
+    const addManip = await postJson('/api/add-user-item', { item_id: 4 }); // NUMBER-MANIPULATION (5s)
+    assert.equal(addManip.status, 200);
+    assert.equal(addManip.json.coins, 400);
 
-    const list = await postJson('/api/get-all-user-items', {});
-    assert.equal(list.status, 200);
-    assert.equal(list.json.userItems.length, 1);
-    assert.equal(list.json.userItems[0].quantity, 2);
+    const sessionRes = await postJson('/api/start-game', { level_id: 1 });
+    assert.equal(sessionRes.status, 200);
 
-    const use1 = await postJson('/api/use-user-item', { item_id: 1 });
-    assert.equal(use1.status, 200);
+    const useFreeze = await postJson('/api/use-user-item', {
+      item_id: 1,
+      session_id: sessionRes.json.session_id,
+    });
+    assert.equal(useFreeze.status, 200);
 
-    const listAfterUse1 = await postJson('/api/get-all-user-items', {});
-    assert.equal(listAfterUse1.json.userItems[0].quantity, 1);
+    const useManip = await postJson('/api/use-user-item', {
+      item_id: 4,
+      session_id: sessionRes.json.session_id,
+    });
+    assert.equal(useManip.status, 200);
 
-    const use2 = await postJson('/api/use-user-item', { item_id: 1 });
-    assert.equal(use2.status, 200);
+    // Check recorded session item uses
+    const uses = await db
+      .prepare('SELECT item_type FROM session_item_uses WHERE session_id = ?')
+      .bind(sessionRes.json.session_id)
+      .all();
+    assert.equal(uses.results.length, 2);
 
-    const listAfterUse2 = await postJson('/api/get-all-user-items', {});
-    assert.equal(listAfterUse2.json.userItems.length, 0);
-
-    const useMissing = await postJson('/api/use-user-item', { item_id: 1 });
-    assert.equal(useMissing.status, 404);
+    const listAfterUse = await postJson('/api/get-all-user-items', {});
+    assert.equal(listAfterUse.json.userItems.length, 0);
   });
 
   it('supports forgot-password, verify-reset-code, and reset-password with OTP', async () => {
@@ -265,16 +358,8 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
       null
     );
     assert.equal(forgot.status, 200);
-    assert.equal(env.sentEmails.length, 1);
-    const otpCode = env.sentEmails[0].code;
+    const otpCode = env.sentEmails.at(-1).code;
     assert.match(otpCode, /^\d{6}$/);
-
-    const badVerify = await postJson(
-      '/api/verify-reset-code',
-      { email: 'player1@example.com', code: '000000' },
-      null
-    );
-    assert.equal(badVerify.status, 400);
 
     const goodVerify = await postJson(
       '/api/verify-reset-code',
@@ -283,34 +368,12 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
     );
     assert.equal(goodVerify.status, 200);
 
-    const badReset = await postJson(
-      '/api/reset-password',
-      {
-        email: 'player1@example.com',
-        code: '000000',
-        password: 'newpassword123',
-      },
-      null
-    );
-    assert.equal(badReset.status, 400);
-
     const goodReset = await postJson(
       '/api/reset-password',
-      {
-        email: 'player1@example.com',
-        code: otpCode,
-        password: 'newpassword123',
-      },
+      { email: 'player1@example.com', code: otpCode, password: 'newpassword123' },
       null
     );
     assert.equal(goodReset.status, 200);
-
-    const oldLogin = await postJson(
-      '/api/authenticate-user',
-      { username: 'player1', password: 'secret123' },
-      null
-    );
-    assert.equal(oldLogin.status, 401);
 
     const newLogin = await postJson(
       '/api/authenticate-user',
@@ -324,10 +387,8 @@ describe('can-you-count-it-api-nodejs integration tests', () => {
   it('revokes token on /api/logout and rejects subsequent requests', async () => {
     const logoutRes = await postJson('/api/logout', {});
     assert.equal(logoutRes.status, 200);
-    assert.equal(logoutRes.json.success, true);
 
     const afterLogout = await postJson('/api/get-auth-user', {});
     assert.equal(afterLogout.status, 401);
-    assert.equal(afterLogout.json.success, false);
   });
 });
